@@ -1,0 +1,51 @@
+services:
+  api:
+    build: .
+    # API keys, models and limits; an empty variable means the default
+    env_file: .env
+    environment:
+      JWT_SECRET: ${JWT_SECRET:?set JWT_SECRET in .env}
+      DATABASE_URL: postgresql+asyncpg://lagoa:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@db:5432/lagoa
+      # Ollama runs on the host, not in a container
+      OLLAMA_URL: ${OLLAMA_URL:-http://host.docker.internal:11434}
+    extra_hosts:
+      # Docker Desktop knows this name, Docker on Linux does not
+      - "host.docker.internal:host-gateway"
+    ports:
+      # localhost only: put a reverse proxy with HTTPS in front of it on a server
+      - "127.0.0.1:${API_PORT:-8000}:8000"
+    depends_on:
+      db:
+        condition: service_healthy
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://localhost:8000/api/health', timeout=3)"
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+    restart: unless-stopped
+
+  db:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: lagoa
+      POSTGRES_DB: lagoa
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+    ports:
+      # localhost only, for running the API and Alembic outside Docker
+      - "127.0.0.1:${POSTGRES_PORT:-5433}:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U lagoa -d lagoa"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+volumes:
+  pgdata:

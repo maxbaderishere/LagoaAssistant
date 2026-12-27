@@ -1,0 +1,12 @@
+.git
+.github
+.venv
+.env
+.*_cache
+**/__pycache__
+.coverage
+htmlcov
+.claude
+.idea
+.vscode
+tests
