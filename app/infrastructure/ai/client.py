@@ -75,8 +75,15 @@ class MeteredClient(AIClient):
         tokens: Tokens spent so far, those of failed and stopped answers included.
     """
 
-    def __init__(self, client: AIClient) -> None:
+    def __init__(self, client: AIClient, max_answer_tokens: int) -> None:
+        """Wrap a client.
+
+        Args:
+            client: The model to ask.
+            max_answer_tokens: Longest answer: a stopped one is never charged for more.
+        """
         self._client = client
+        self._max_answer_tokens = max_answer_tokens
         self.is_free = client.is_free
         self.tokens = 0
 
@@ -91,7 +98,7 @@ class MeteredClient(AIClient):
             # The provider charges for a stopped answer too, but does not tell how much
             if not self.is_free:
                 written = int((time.monotonic() - started) * TOKENS_PER_SECOND)
-                self.tokens += context.estimated_tokens + written
+                self.tokens += context.estimated_tokens + min(written, self._max_answer_tokens)
             raise
         self.tokens += completion.tokens
         return completion

@@ -67,7 +67,7 @@ async def test_client_without_connections_can_be_closed() -> None:
 
 async def test_meter_adds_up_the_tokens() -> None:
     ai = FakeAI("Hello", 12)
-    metered = MeteredClient(ai)
+    metered = MeteredClient(ai, 1000)
 
     answers = [await metered.generate(QUESTION) for _ in range(2)]
 
@@ -78,7 +78,7 @@ async def test_meter_adds_up_the_tokens() -> None:
 
 async def test_meter_counts_a_refusal() -> None:
     ai = FakeAI("Hello", 12)
-    metered = MeteredClient(ai)
+    metered = MeteredClient(ai, 1000)
     await metered.generate(QUESTION)
     ai.error = ModelRefusedError("No", tokens=5)
 
@@ -89,7 +89,7 @@ async def test_meter_counts_a_refusal() -> None:
 
 
 async def test_meter_counts_an_empty_answer_once() -> None:
-    metered = MeteredClient(FakeAI("", 12))
+    metered = MeteredClient(FakeAI("", 12), 1000)
 
     with pytest.raises(EmptyAnswerError):
         await metered.generate(QUESTION)
@@ -179,7 +179,7 @@ async def test_stopped_answer_costs_the_question_and_what_was_written(free: bool
     ai = FakeAI()
     ai.is_free = free
     ai.during = lambda: asyncio.sleep(10)
-    metered = MeteredClient(ai)
+    metered = MeteredClient(ai, 1000)
 
     with pytest.raises(ModelUnavailableError):
         await within(0.05, metered.generate(Context.build("x" * 3000)))

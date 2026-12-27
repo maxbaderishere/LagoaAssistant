@@ -132,7 +132,8 @@ Every limit is a variable in `.env`; the defaults are in [.env.example](.env.exa
   Local models are free: they do not count and work even when the budget is spent.
 - An estimate is reserved before a model is asked and settled afterwards, so parallel requests cannot spend the
   same last tokens. Only the answer that uses up the budget may go over it.
-- Stopping an answer does not make it free: the question and roughly what was written by then are charged.
+- Stopping an answer does not make it free: the question and roughly what was written by then are charged, but
+  never more than the longest answer (`MAX_ANSWER_TOKENS`).
 - A refusal is 429 (or 503 for the budget of the service) with a `Retry-After` header.
 - The counters live in PostgreSQL and change atomically, so they survive a restart and hold for several
   server processes.

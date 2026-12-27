@@ -183,8 +183,9 @@ class AnswerService:
         """Return the model's answer to the question and charge the user for it."""
         context = await self._memory.context(chat_id, prompt)
         await self._session.commit()
-        estimate = context.estimated_tokens + self._settings.max_answer_tokens
-        async with self._limits.metered(user_id, client, estimate) as metered:
+        async with self._limits.metered(
+            user_id, client, self._settings.max_answer_tokens, context.estimated_tokens
+        ) as metered:
             await self._limits.count_message(user_id)
             answering = run_until_stopped(metered.generate(context), stopped)
             return (await within(self._settings.answer_timeout, answering)).text

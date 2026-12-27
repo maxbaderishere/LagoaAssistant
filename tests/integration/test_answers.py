@@ -712,6 +712,22 @@ async def test_answer_that_takes_too_long_costs_the_question_and_what_was_writte
     assert_unfinished_answer_is_charged(await spent(limits, user), chat_ai)
 
 
+async def test_unfinished_answer_costs_no_more_than_the_longest_one(
+    client: AsyncClient,
+    chat_id: int,
+    user: UserModel,
+    chat_ai: FakeAI,
+    ai_settings: AISettings,
+    limits: LimitService,
+) -> None:
+    ai_settings.answer_timeout, ai_settings.max_answer_tokens = 0.1, 2
+    chat_ai.during = Hanging()
+
+    await ask(client, chat_id)
+
+    assert await spent(limits, user) == chat_ai.contexts[0].estimated_tokens + 2
+
+
 # ---------- the database connection ----------
 
 

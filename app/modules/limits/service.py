@@ -87,7 +87,9 @@ class LimitService:
             await self._session.commit()
 
     @asynccontextmanager
-    async def metered(self, user_id: int, client: AIClient, estimate: int) -> AsyncIterator[MeteredClient]:
+    async def metered(
+        self, user_id: int, client: AIClient, max_answer_tokens: int, question_tokens: int = 0
+    ) -> AsyncIterator[MeteredClient]:
         """Lend a client whose tokens are charged to the user and to the whole service.
 
         The estimate is taken from the budgets first and settled afterwards, so
@@ -97,14 +99,15 @@ class LimitService:
         Args:
             user_id: Who pays.
             client: The model to ask.
-            estimate: Most tokens the block is expected to use.
+            max_answer_tokens: Longest answer the model may write.
+            question_tokens: Estimated tokens of the question, to reserve along with the answer.
 
         Raises:
             TokenBudgetError: On entering, when the user has spent the day's tokens.
             ServiceBudgetError: On entering, when all users together have.
         """
-        metered = MeteredClient(client)
-        reserved = 0 if client.is_free else estimate
+        metered = MeteredClient(client, max_answer_tokens)
+        reserved = 0 if client.is_free else question_tokens + max_answer_tokens
         async with self.token_budget(user_id, reserved, lambda: metered.tokens):
             yield metered
 
