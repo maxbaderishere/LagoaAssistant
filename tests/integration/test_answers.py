@@ -296,7 +296,7 @@ class Hanging:
 
 
 async def ask_until_hang_up(
-    app: FastAPI, headers: dict[str, str], chat_id: int, hang_up: asyncio.Event
+    app: FastAPI, headers: dict[str, str], chat_id: int, hang_up: asyncio.Event, prompt: str = "Hi!"
 ) -> list[Message]:
     """Ask as a server would pass it on when the client disconnects at the event."""
     path = f"/api/chats/{chat_id}/messages"
@@ -317,7 +317,7 @@ async def ask_until_hang_up(
         "client": ("127.0.0.1", 1234),
         "server": ("test", 80),
     }
-    body = [{"type": "http.request", "body": b'{"prompt": "Hi!"}', "more_body": False}]
+    body = [{"type": "http.request", "body": json.dumps({"prompt": prompt}).encode(), "more_body": False}]
     sent: list[Message] = []
 
     async def receive() -> Message:
@@ -397,6 +397,25 @@ async def test_second_question_is_refused_while_the_first_is_answered(
 
     assert [(r.status_code, r.json()["code"]) for r in refused] == [(429, "answer_in_progress")]
     assert await messages(client, chat_id) == [("First", "An answer.")]
+
+
+async def test_wrong_chat_or_model_is_reported_even_while_a_question_is_answered(
+    client: AsyncClient, chat_id: int, chat_ai: FakeAI, limits: LimitService, user: UserModel
+) -> None:
+    refused: list[Response] = []
+
+    async def ask_wrongly() -> None:
+        refused.extend([await ask(client, chat_id + 1), await ask(client, chat_id, model="nope")])
+
+    chat_ai.during = ask_wrongly
+
+    assert (await ask(client, chat_id)).status_code == 200
+
+    assert [(r.status_code, r.json()["code"]) for r in refused] == [
+        (404, "chat_not_found"),
+        (400, "unknown_model"),
+    ]
+    assert (await limits.usage(user.id)).messages.used == 1
 
 
 # ---------- the title ----------
@@ -600,6 +619,97 @@ async def test_question_over_the_token_budget_does_not_reach_the_model(
 
     assert (response.status_code, response.json()["code"]) == (429, "token_budget_exceeded")
     assert len(chat_ai.contexts) == 1
+
+
+@pytest.mark.usefixtures("question")
+async def test_longest_answer_is_reserved_while_the_model_writes(
+    client: AsyncClient,
+    chat_id: int,
+    chat_ai: FakeAI,
+    ai_settings: AISettings,
+    limits: LimitService,
+    user: UserModel,
+) -> None:
+    chat_ai.tokens = 30
+    reserved: list[int] = []
+
+    async def look() -> None:
+        reserved.append(await spent(limits, user))
+
+    chat_ai.during = look
+
+    await ask(client, chat_id)
+
+    assert reserved == [chat_ai.contexts[0].estimated_tokens + ai_settings.max_answer_tokens]
+    assert await spent(limits, user) == 30
+
+
+async def test_question_over_the_message_limit_costs_no_tokens(
+    client: AsyncClient,
+    chat_id: int,
+    chat_ai: FakeAI,
+    limit_settings: LimitSettings,
+    limits: LimitService,
+    user: UserModel,
+) -> None:
+    limit_settings.messages_per_minute = 1
+    chat_ai.tokens = 7
+    await ask(client, chat_id)
+
+    response = await ask(client, chat_id)
+
+    assert (response.status_code, response.json()["code"]) == (429, "too_many_requests")
+    assert len(chat_ai.contexts) == 1
+    assert await spent(limits, user) == 7
+
+
+def assert_unfinished_answer_is_charged(tokens: int, ai: FakeAI) -> None:
+    """Check the price of the only answer: its question and up to 10 seconds of writing."""
+    if ai.is_free:
+        assert tokens == 0
+    else:
+        question = ai.contexts[0].estimated_tokens
+        assert question < tokens < question + 1000
+
+
+@pytest.mark.parametrize("free", [False, True])
+async def test_answer_stopped_by_the_user_costs_the_question_and_what_was_written(
+    app: FastAPI,
+    chat_id: int,
+    user: UserModel,
+    auth_headers: AuthHeaders,
+    chat_ai: FakeAI,
+    limits: LimitService,
+    free: bool,
+) -> None:
+    chat_ai.is_free = free
+    hang_up = asyncio.Event()
+    chat_ai.during = Hanging(started=lambda: asyncio.get_running_loop().call_later(0.05, hang_up.set))
+
+    sent = await ask_until_hang_up(app, auth_headers(user), chat_id, hang_up, prompt="x" * 3000)
+
+    assert sent[0]["status"] == 499
+    assert_unfinished_answer_is_charged(await spent(limits, user), chat_ai)
+
+
+@pytest.mark.parametrize("free", [False, True])
+async def test_answer_that_takes_too_long_costs_the_question_and_what_was_written(
+    client: AsyncClient,
+    chat_id: int,
+    user: UserModel,
+    chat_ai: FakeAI,
+    ai_settings: AISettings,
+    limits: LimitService,
+    free: bool,
+) -> None:
+    chat_ai.is_free = free
+    ai_settings.answer_timeout = 0.05
+    chat_ai.during = Hanging()
+
+    response = await ask(client, chat_id, "x" * 3000)
+
+    assert response.status_code == 503
+    assert_unfinished_answer_is_charged(await spent(limits, user), chat_ai)
 
 
 # ---------- the database connection ----------

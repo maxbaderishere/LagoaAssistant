@@ -7,13 +7,14 @@ from contextlib import AsyncExitStack
 import pytest
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient, Response
-from sqlalchemy import func, text
+from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import LimitSettings
 from app.core.exceptions import ModelUnavailableError
 from app.modules.auth.models import UserModel
 from app.modules.auth.passwords import hash_password
+from app.modules.chats.models import ChatModel
 from app.modules.limits.models import AnswerSlotModel
 from tests.fakes import FakeAI
 from tests.integration.conftest import AuthHeaders, MakeUser
@@ -249,6 +250,47 @@ async def test_second_question_waits_for_the_first(client: AsyncClient, chat_ai:
     assert (await client.get("/api/usage")).json()["messages"]["used"] == 1
 
 
+async def test_question_during_an_answer_is_refused_before_the_budget_is_checked(
+    client: AsyncClient, chat_ai: FakeAI, limit_settings: LimitSettings
+) -> None:
+    limit_settings.tokens_per_day = 1
+    chat_id = await new_chat(client)
+    meanwhile: list[Response] = []
+
+    async def ask_again() -> None:
+        meanwhile.append(await ask(client, chat_id))
+
+    chat_ai.during = ask_again
+
+    assert (await ask(client, chat_id)).status_code == 200
+    assert [response.json().get("code") for response in meanwhile] == ["answer_in_progress"]
+
+
+async def test_next_question_waits_until_the_answer_is_saved(
+    client: AsyncClient, chat_ai: FakeAI, session: AsyncSession
+) -> None:
+    chat_id, another_chat = await new_chat(client), await new_chat(client)
+    locked = asyncio.Event()
+
+    async def lock_chat() -> None:
+        chat_ai.during = None
+        await session.execute(select(ChatModel.id).where(ChatModel.id == chat_id).with_for_update())
+        locked.set()
+
+    chat_ai.during = lock_chat
+
+    async with asyncio.timeout(10), asyncio.TaskGroup() as tasks:
+        first = tasks.create_task(ask(client, chat_id))
+        await locked.wait()
+        while not await session.scalar(text("SELECT count(*) FROM pg_locks WHERE NOT granted")):
+            pass
+        second = await ask(client, another_chat)
+        await session.commit()
+
+    assert_refused(second, "answer_in_progress", 5)
+    assert first.result().status_code == 200
+
+
 async def test_users_ask_at_the_same_time(client: AsyncClient, other: AsyncClient, chat_ai: FakeAI) -> None:
     chat_id, other_chat = await new_chat(client), await new_chat(other)
     meanwhile: list[Response] = []
@@ -348,6 +390,13 @@ async def test_question_refused_by_the_budget_is_not_counted(
     await ask(client, chat)
 
     assert (await ask(client, chat)).json()["code"] == "token_budget_exceeded"
+    assert (await client.get("/api/usage")).json()["messages"]["used"] == 1
+
+
+async def test_question_the_model_failed_to_answer_is_counted(client: AsyncClient, chat_ai: FakeAI) -> None:
+    chat_ai.error = ModelUnavailableError("The model is down")
+
+    assert (await ask(client, await new_chat(client))).status_code == 503
     assert (await client.get("/api/usage")).json()["messages"]["used"] == 1
 
 
