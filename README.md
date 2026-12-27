@@ -176,6 +176,7 @@ later. When the first part grows over `MAX_CONTEXT_CHARS`, its older messages ar
 main.py                 application, lifespan: creates the services
 app/
 ├── core/               settings, errors, database session, shared schemas
+├── gateway/            one call to a model: request and answer types, budgets, timeout, stop
 ├── infrastructure/
 │   └── ai/             clients of Groq, Gemini, Claude and Ollama, registry of the available models
 └── modules/
@@ -197,7 +198,9 @@ flowchart LR
     client[Client] --> router["router<br/>HTTP, schemas"]
     router --> service["service<br/>rules, transactions"]
     service --> repository["repository<br/>queries"]
-    service --> ai["AI clients"]
+    service --> inference["InferenceService<br/>budgets, timeout, stop"]
+    inference --> ai["AI clients"]
+    service -->|titles, summaries,<br/>quick replies| ai
     repository --> pg[(PostgreSQL)]
     ai --> providers["Groq · Gemini<br/>Claude · Ollama"]
 ```

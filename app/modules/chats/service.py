@@ -3,12 +3,14 @@
 import logging
 from dataclasses import dataclass
 from datetime import timedelta
+from functools import partial
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.cancellation import StopSignal, run_until_stopped
+from app.core.cancellation import StopSignal
 from app.core.config import AISettings
 from app.core.exceptions import ChatNotFoundError, ModelError, NoModelsError, TooManyRequestsError
+from app.gateway.service import Caller, InferenceService
 from app.infrastructure.ai.client import AIClient, within
 from app.infrastructure.ai.registry import ModelRegistry
 from app.modules.chats.memory import ChatMemory
@@ -107,9 +109,15 @@ class AnswerService:
     """
 
     def __init__(
-        self, session: AsyncSession, limits: LimitService, registry: ModelRegistry, settings: AISettings
+        self,
+        session: AsyncSession,
+        inference: InferenceService,
+        limits: LimitService,
+        registry: ModelRegistry,
+        settings: AISettings,
     ) -> None:
         self._session = session
+        self._inference = inference
         self._limits = limits
         self._registry = registry
         self._settings = settings
@@ -142,7 +150,7 @@ class AnswerService:
         model_id, client = self._registry.get(model_id)
         await self._chats.get(user_id, chat_id)  # 404 before anything is counted
         async with self._limits.answer_slot(user_id, self._slot_lifetime):
-            text = await self._ask(user_id, chat_id, prompt, client, stopped)
+            text = await self._ask(user_id, chat_id, prompt, model_id, stopped)
             chat, unnamed = await self._chats.add_message(user_id, chat_id, prompt, text)
         if unnamed:
             chat = await self._name(user_id, chat, prompt, text, client)
@@ -178,19 +186,14 @@ class AnswerService:
         """Longest time an answer can take, with a reserve for the database."""
         return timedelta(seconds=self._settings.answer_timeout + 60)
 
-    async def _ask(
-        self, user_id: int, chat_id: int, prompt: str, client: AIClient, stopped: StopSignal
-    ) -> str:
+    async def _ask(self, user_id: int, chat_id: int, prompt: str, model_id: str, stopped: StopSignal) -> str:
         """Return the model's answer to the question and charge the user for it."""
-        request = await self._memory.request(chat_id, prompt)
+        request = await self._memory.request(chat_id, prompt, model_id)
         await self._session.commit()
-        async with self._limits.metered(
-            user_id, client, self._settings.max_answer_tokens, request.estimated_tokens
-        ) as metered:
-            await self._limits.count_message(user_id)
-            answering = run_until_stopped(metered.generate(request), stopped)
-            completion = await within(self._settings.answer_timeout, answering)
-        return answer_text(completion)
+        response = await self._inference.generate(
+            request, Caller(user_id), stopped, admit=partial(self._limits.count_message, user_id)
+        )
+        return answer_text(response.completion)
 
     async def _name(
         self, user_id: int, chat: ChatModel, prompt: str, answer: str, chat_client: AIClient

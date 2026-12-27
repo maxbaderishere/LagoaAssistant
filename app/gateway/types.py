@@ -34,10 +34,13 @@ class InferenceRequest:
     Attributes:
         messages: The conversation, oldest first, ending with the new question.
         instructions: What the model has to know or follow besides the conversation, if anything.
+        model: Public id of the model, or None for the default one. Read by the gateway; a client
+            asks the one model it was made for.
     """
 
     messages: tuple[Message, ...]
     instructions: str | None = None
+    model: str | None = None
 
     @property
     def estimated_tokens(self) -> int:
@@ -76,3 +79,16 @@ class Completion:
     text: str
     finish_reason: FinishReason
     usage: TokenUsage | None
+
+
+@dataclass(frozen=True, slots=True)
+class InferenceResponse:
+    """The answer to a request.
+
+    Attributes:
+        model: Public id of the model that answered.
+        completion: What it answered.
+    """
+
+    model: str
+    completion: Completion

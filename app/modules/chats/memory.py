@@ -55,7 +55,7 @@ class ChatMemory:
         self._messages = MessageRepository(session)
         self._settings = settings
 
-    async def request(self, chat_id: int, prompt: str) -> InferenceRequest:
+    async def request(self, chat_id: int, prompt: str, model_id: str) -> InferenceRequest:
         """Return what to send to the model to answer a new question of the chat."""
         summary = await self._messages.summary(chat_id)
         messages = await self._messages.latest(
@@ -72,7 +72,7 @@ class ChatMemory:
         # The text is empty if the model refused the very first messages
         if summary and summary.text:
             instructions = _SUMMARY_INSTRUCTION.format(summary=summary.text)
-        return InferenceRequest(tuple(conversation), instructions)
+        return InferenceRequest(tuple(conversation), instructions, model_id)
 
     def _fitting(self, messages: list[MessageModel]) -> list[tuple[str, str]]:
         """Return the questions with their answers, the older ones shortened beyond ``max_context_chars``."""

@@ -103,7 +103,9 @@ async def test_every_message_is_either_in_the_context_or_in_the_summary(
 
     for n in range(1, 21):
         async with sessions() as session:
-            summarised, verbatim = remembered(await ChatMemory(session, ai_settings).request(chat.id, "?"))
+            summarised, verbatim = remembered(
+                await ChatMemory(session, ai_settings).request(chat.id, "?", "fake")
+            )
             assert summarised + verbatim == numbered(n - 1)
             assert min(n - 1, keep_last) <= len(verbatim) < keep_last + summarise_every
 
@@ -151,9 +153,9 @@ async def test_memory_catches_up_after_the_summary_model_has_failed(
 async def test_first_question_has_only_itself_as_context(
     session: AsyncSession, chat: ChatModel, ai_settings: AISettings
 ) -> None:
-    request = await ChatMemory(session, ai_settings).request(chat.id, "Hi!")
+    request = await ChatMemory(session, ai_settings).request(chat.id, "Hi!", "fake")
 
-    assert request == InferenceRequest((UserMessage("Hi!"),))
+    assert request == InferenceRequest((UserMessage("Hi!"),), model="fake")
 
 
 async def test_context_has_nothing_of_other_chats(
@@ -166,9 +168,9 @@ async def test_context_has_nothing_of_other_chats(
     session.add(SummaryModel(chat_id=other.id, text="Secret", last_message_id=message.id - 1))
     await session.commit()
 
-    request = await ChatMemory(session, ai_settings).request(chat.id, "Hi!")
+    request = await ChatMemory(session, ai_settings).request(chat.id, "Hi!", "fake")
 
-    assert request == InferenceRequest((UserMessage("Hi!"),))
+    assert request == InferenceRequest((UserMessage("Hi!"),), model="fake")
 
 
 @pytest.mark.parametrize(
@@ -181,7 +183,7 @@ async def test_older_messages_that_do_not_fit_are_shortened_but_never_left_out(
     session.add_all(MessageModel(chat_id=chat.id, prompt="q" * 1000, response="a" * 1000) for _ in range(3))
     await session.commit()
 
-    request = await ChatMemory(session, ai_settings).request(chat.id, "A question")
+    request = await ChatMemory(session, ai_settings).request(chat.id, "A question", "fake")
 
     lengths = [len(message.text) for message in request.messages[:-1]]
     assert lengths == [501] * 2 * (3 - whole) + [1000] * 2 * whole
@@ -193,7 +195,10 @@ async def test_short_messages_are_never_shortened(
     ai_settings.max_context_chars = 1
     await add_messages(session, chat, 3)
 
-    assert remembered(await ChatMemory(session, ai_settings).request(chat.id, "?")) == ([], numbered(3))
+    assert remembered(await ChatMemory(session, ai_settings).request(chat.id, "?", "fake")) == (
+        [],
+        numbered(3),
+    )
 
 
 async def test_summary_is_taken_literally(
@@ -202,7 +207,7 @@ async def test_summary_is_taken_literally(
     session.add(SummaryModel(chat_id=chat.id, text="Uses {summary} and {0} in Python", last_message_id=1))
     await session.commit()
 
-    request = await ChatMemory(session, ai_settings).request(chat.id, "Hi!")
+    request = await ChatMemory(session, ai_settings).request(chat.id, "Hi!", "fake")
 
     assert request.instructions is not None
     assert request.instructions.endswith("\n\nUses {summary} and {0} in Python")
@@ -214,7 +219,7 @@ async def test_empty_summary_is_not_sent(
     session.add(SummaryModel(chat_id=chat.id, text="", last_message_id=1))
     await session.commit()
 
-    assert (await ChatMemory(session, ai_settings).request(chat.id, "Hi!")).instructions is None
+    assert (await ChatMemory(session, ai_settings).request(chat.id, "Hi!", "fake")).instructions is None
 
 
 # ---------- keeping it up to date ----------

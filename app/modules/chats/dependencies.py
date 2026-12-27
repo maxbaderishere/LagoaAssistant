@@ -5,6 +5,7 @@ from typing import Annotated
 from fastapi import Depends, Request
 
 from app.core.dependencies import DbDep, SessionmakerDep
+from app.gateway.dependencies import InferenceServiceDep
 from app.modules.chats.memory import MemoryKeeper
 from app.modules.chats.service import AnswerService, ChatService
 from app.modules.limits.dependencies import LimitServiceDep
@@ -17,10 +18,14 @@ def get_chat_service(session: DbDep) -> ChatService:
 
 
 def get_answer_service(
-    request: Request, session: DbDep, limits: LimitServiceDep, registry: ModelRegistryDep
+    request: Request,
+    session: DbDep,
+    inference: InferenceServiceDep,
+    limits: LimitServiceDep,
+    registry: ModelRegistryDep,
 ) -> AnswerService:
-    """Return the service that asks the models."""
-    return AnswerService(session, limits, registry, request.app.state.ai_settings)
+    """Return the service that answers in the chats."""
+    return AnswerService(session, inference, limits, registry, request.app.state.ai_settings)
 
 
 def get_memory_keeper(

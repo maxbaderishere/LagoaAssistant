@@ -92,8 +92,10 @@ async def test_model_sees_the_earlier_messages(client: AsyncClient, chat_id: int
     await ask(client, chat_id, "How are you?")
 
     assert chat_ai.requests == [
-        InferenceRequest((UserMessage("Hi!"),)),
-        InferenceRequest((UserMessage("Hi!"), AssistantMessage("Hello!"), UserMessage("How are you?"))),
+        InferenceRequest((UserMessage("Hi!"),), model="fake"),
+        InferenceRequest(
+            (UserMessage("Hi!"), AssistantMessage("Hello!"), UserMessage("How are you?")), model="fake"
+        ),
     ]
 
 
