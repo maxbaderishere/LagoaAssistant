@@ -9,21 +9,28 @@ import httpx2
 import pytest
 
 from app.core.exceptions import (
-    EmptyAnswerError,
     ModelError,
     ModelQuotaError,
     ModelRefusedError,
     ModelUnavailableError,
 )
+from app.gateway.types import (
+    AssistantMessage,
+    Completion,
+    InferenceRequest,
+    TokenUsage,
+    UserMessage,
+)
 from app.infrastructure.ai.claude import ClaudeClient
-from app.infrastructure.ai.client import AIClient, Completion
-from app.infrastructure.ai.context import Context, Turn
+from app.infrastructure.ai.client import AIClient
 from app.infrastructure.ai.gemini import GeminiClient
 from app.infrastructure.ai.groq import GroqClient
 from app.infrastructure.ai.ollama import OllamaClient, list_local_models
 
-QUESTION = Context((Turn("user", "Hi"),))
-CONVERSATION = Context((Turn("user", "Hi"), Turn("assistant", "Hello"), Turn("user", "Bye")), "Be brief")
+QUESTION = InferenceRequest((UserMessage("Hi"),))
+CONVERSATION = InferenceRequest(
+    (UserMessage("Hi"), AssistantMessage("Hello"), UserMessage("Bye")), "Be brief"
+)
 
 type Json = dict[str, Any]
 
@@ -97,10 +104,10 @@ def ollama(server: Server) -> AIClient:
 type Connect = Callable[[Server], AIClient]
 
 
-def groq_answer(text: str | None) -> Json:
+def groq_answer(text: object, finish_reason: str = "stop") -> Json:
     message = {"role": "assistant", "content": text}
     return {
-        "choices": [{"index": 0, "finish_reason": "stop", "message": message}],
+        "choices": [{"index": 0, "finish_reason": finish_reason, "message": message}],
         "usage": {"prompt_tokens": 5, "completion_tokens": 7, "total_tokens": 12},
     }
 
@@ -124,9 +131,15 @@ def claude_answer(*blocks: Json, stop_reason: str = "end_turn") -> Json:
     }
 
 
-def ollama_answer(text: str) -> Json:
+def ollama_answer(text: object, done_reason: str = "stop") -> Json:
     message = {"role": "assistant", "content": text}
-    return {"message": message, "done": True, "prompt_eval_count": 5, "eval_count": 7}
+    return {
+        "message": message,
+        "done": True,
+        "done_reason": done_reason,
+        "prompt_eval_count": 5,
+        "eval_count": 7,
+    }
 
 
 def claude_text(text: str) -> Json:
@@ -157,7 +170,30 @@ def _retry_at_once(monkeypatch: pytest.MonkeyPatch) -> None:
 async def test_answer_is_returned(connect: Connect, body: Json) -> None:
     completion = await connect(Server(body)).generate(QUESTION)
 
-    assert completion.text == "Hello"
+    assert completion == Completion("Hello", "stop", TokenUsage(5, 7))
+
+
+@pytest.mark.parametrize(
+    ("connect", "body"),
+    [
+        pytest.param(groq, groq_answer("Hel", "length"), id="groq"),
+        pytest.param(gemini, gemini_answer({"text": "Hel"}, finish_reason="MAX_TOKENS"), id="gemini"),
+        pytest.param(
+            gemini, gemini_answer({"text": "Hel"}, finish_reason="CONTINUATION"), id="gemini-continuation"
+        ),
+        pytest.param(claude, claude_answer(claude_text("Hel"), stop_reason="max_tokens"), id="claude"),
+        pytest.param(
+            claude,
+            claude_answer(claude_text("Hel"), stop_reason="model_context_window_exceeded"),
+            id="claude-context-window",
+        ),
+        pytest.param(ollama, ollama_answer("Hel", "length"), id="ollama"),
+    ],
+)
+async def test_answer_cut_by_the_token_limit_is_returned(connect: Connect, body: Json) -> None:
+    completion = await connect(Server(body)).generate(QUESTION)
+
+    assert completion == Completion("Hel", "length", TokenUsage(5, 7))
 
 
 @pytest.mark.parametrize(("connect", "body"), ANSWERS)
@@ -215,23 +251,34 @@ async def test_failed_connection_means_unavailable(connect: Connect, failure: st
 
 
 @pytest.mark.parametrize(
-    ("connect", "body", "tokens"),
+    ("connect", "body", "usage"),
     [
-        pytest.param(groq, groq_answer(""), 12, id="groq"),
-        pytest.param(groq, groq_answer(None), 12, id="groq-null"),
-        pytest.param(gemini, gemini_answer(), 12, id="gemini-no-parts"),
-        pytest.param(gemini, {}, 0, id="gemini-no-candidates"),
-        pytest.param(claude, claude_answer(), 12, id="claude-no-blocks"),
-        pytest.param(ollama, ollama_answer(""), 0, id="ollama"),
+        pytest.param(groq, groq_answer(""), TokenUsage(5, 7), id="groq"),
+        pytest.param(groq, groq_answer(None), TokenUsage(5, 7), id="groq-null"),
+        pytest.param(gemini, gemini_answer(), TokenUsage(5, 7), id="gemini-no-parts"),
+        pytest.param(gemini, {}, None, id="gemini-no-candidates"),
+        pytest.param(claude, claude_answer(), TokenUsage(5, 7), id="claude-no-blocks"),
+        pytest.param(ollama, ollama_answer(""), TokenUsage(5, 7), id="ollama"),
+        pytest.param(ollama, ollama_answer(None), TokenUsage(5, 7), id="ollama-null"),
     ],
 )
-async def test_answer_without_text_is_an_error_that_keeps_the_tokens(
-    connect: Connect, body: Json, tokens: int
+async def test_answer_without_text_is_returned_with_its_usage(
+    connect: Connect, body: Json, usage: TokenUsage | None
 ) -> None:
-    with pytest.raises(EmptyAnswerError) as caught:
-        await connect(Server(body)).generate(QUESTION)
+    assert await connect(Server(body)).generate(QUESTION) == Completion("", "stop", usage)
 
-    assert caught.value.tokens == tokens
+
+@pytest.mark.parametrize(
+    ("connect", "body"),
+    [
+        pytest.param(groq, groq_answer(["Hello"]), id="groq"),
+        pytest.param(claude, claude_answer({"type": "text", "text": 5}), id="claude"),
+        pytest.param(ollama, ollama_answer({"text": "Hello"}), id="ollama"),
+    ],
+)
+async def test_answer_that_is_not_a_text_is_a_model_error(connect: Connect, body: Json) -> None:
+    with pytest.raises(ModelUnavailableError):
+        await connect(Server(body)).generate(QUESTION)
 
 
 @pytest.mark.parametrize(
@@ -274,14 +321,17 @@ async def test_groq_request() -> None:
     assert server.requests[0].headers["authorization"] == "Bearer key"
 
 
-async def test_groq_counts_all_tokens() -> None:
-    assert (await groq(Server(groq_answer("Hello"))).generate(QUESTION)).tokens == 12
+async def test_groq_charges_the_total() -> None:
+    body = groq_answer("Hello")
+    body["usage"]["total_tokens"] = 20
+
+    assert (await groq(Server(body)).generate(QUESTION)).usage == TokenUsage(5, 15)
 
 
-async def test_groq_answer_without_usage_costs_nothing() -> None:
+async def test_groq_answer_without_usage() -> None:
     body = groq_answer("Hello") | {"usage": None}
 
-    assert await groq(Server(body)).generate(QUESTION) == Completion("Hello", 0)
+    assert await groq(Server(body)).generate(QUESTION) == Completion("Hello", "stop", None)
 
 
 # ---------- Gemini ----------
@@ -315,20 +365,21 @@ async def test_gemini_request_without_system_text() -> None:
 async def test_gemini_reasoning_is_not_part_of_the_answer() -> None:
     body = gemini_answer({"text": "Let me think", "thought": True}, {"text": "Hel"}, {"text": "lo"})
 
-    assert await gemini(Server(body)).generate(QUESTION) == Completion("Hello", 12)
+    assert (await gemini(Server(body)).generate(QUESTION)).text == "Hello"
+
+
+async def test_gemini_thinking_is_part_of_the_output() -> None:
+    body = gemini_answer({"text": "Hello"})
+    body["usageMetadata"] |= {"thoughtsTokenCount": 100, "totalTokenCount": 112}
+
+    assert (await gemini(Server(body)).generate(QUESTION)).usage == TokenUsage(5, 107)
 
 
 @pytest.mark.parametrize("usage", [None, {"promptTokenCount": 5}])
-async def test_gemini_answer_without_a_total_costs_nothing(usage: Json | None) -> None:
+async def test_gemini_answer_without_a_total_has_no_usage(usage: Json | None) -> None:
     body = gemini_answer({"text": "Hello"}) | {"usageMetadata": usage}
 
-    assert (await gemini(Server(body)).generate(QUESTION)).tokens == 0
-
-
-async def test_gemini_answer_cut_by_the_token_limit_is_returned() -> None:
-    body = gemini_answer({"text": "Hel"}, finish_reason="MAX_TOKENS")
-
-    assert (await gemini(Server(body)).generate(QUESTION)).text == "Hel"
+    assert (await gemini(Server(body)).generate(QUESTION)).usage is None
 
 
 @pytest.mark.parametrize("reason", ["SAFETY", "PROHIBITED_CONTENT", "BLOCKLIST", "SPII", "RECITATION"])
@@ -393,7 +444,7 @@ async def test_claude_joins_the_text_and_skips_the_thinking() -> None:
     thinking = {"type": "thinking", "thinking": "Let me think", "signature": "s"}
     body = claude_answer(thinking, claude_text("Hel"), claude_text("lo"))
 
-    assert await claude(Server(body)).generate(QUESTION) == Completion("Hello", 12)
+    assert await claude(Server(body)).generate(QUESTION) == Completion("Hello", "stop", TokenUsage(5, 7))
 
 
 async def test_claude_refusal_keeps_the_tokens() -> None:
@@ -403,6 +454,14 @@ async def test_claude_refusal_keeps_the_tokens() -> None:
         await claude(Server(body)).generate(QUESTION)
 
     assert caught.value.tokens == 12
+
+
+async def test_claude_answer_without_usage_cannot_be_read() -> None:
+    body = claude_answer(claude_text("Hello"))
+    del body["usage"]
+
+    with pytest.raises(ModelUnavailableError):
+        await claude(Server(body)).generate(QUESTION)
 
 
 # ---------- Ollama ----------
@@ -428,8 +487,16 @@ async def test_ollama_request() -> None:
     assert str(server.requests[0].url) == "http://ollama:11434/api/chat"
 
 
-async def test_ollama_tokens_are_free() -> None:
-    assert (await ollama(Server(ollama_answer("Hello"))).generate(QUESTION)).tokens == 0
+def test_ollama_is_free() -> None:
+    assert ollama(Server()).is_free
+
+
+@pytest.mark.parametrize("missing", ["prompt_eval_count", "eval_count"])
+async def test_ollama_answer_without_a_number_has_no_usage(missing: str) -> None:
+    body = ollama_answer("Hello")
+    del body[missing]
+
+    assert (await ollama(Server(body)).generate(QUESTION)).usage is None
 
 
 async def test_local_models_are_listed() -> None:
@@ -464,8 +531,3 @@ async def test_request_too_big_for_groq_is_a_matter_of_its_quota() -> None:
 
     with pytest.raises(ModelQuotaError, match="too long"):
         await groq(server).generate(QUESTION)
-
-
-async def test_missing_text_of_a_local_model_is_an_empty_answer() -> None:
-    with pytest.raises(EmptyAnswerError):
-        await ollama(Server({"message": {"role": "assistant", "content": None}})).generate(QUESTION)

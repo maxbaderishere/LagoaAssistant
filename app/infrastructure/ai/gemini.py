@@ -8,8 +8,8 @@ from google import genai
 from google.genai import errors, types
 
 from app.core.exceptions import ModelQuotaError, ModelRefusedError, ModelUnavailableError
-from app.infrastructure.ai.client import AIClient, Completion
-from app.infrastructure.ai.context import Context
+from app.gateway.types import Completion, InferenceRequest, TokenUsage, UserMessage
+from app.infrastructure.ai.client import AIClient
 
 _REFUSALS = frozenset(
     {
@@ -20,6 +20,7 @@ _REFUSALS = frozenset(
         types.FinishReason.RECITATION,
     }
 )
+_CUT = frozenset({types.FinishReason.MAX_TOKENS, types.FinishReason.CONTINUATION})
 
 
 class GeminiClient(AIClient):
@@ -50,14 +51,17 @@ class GeminiClient(AIClient):
         self._model = model
         self._max_tokens = max_tokens
 
-    async def _complete(self, context: Context) -> Completion:
-        # Gemini calls the assistant "model" and takes the system text in the config
+    async def _complete(self, request: InferenceRequest) -> Completion:
+        # Gemini calls the assistant "model" and takes the instructions in the config
         contents: list[Any] = [
-            {"role": "model" if turn.role == "assistant" else "user", "parts": [{"text": turn.text}]}
-            for turn in context.turns
+            {
+                "role": "user" if isinstance(message, UserMessage) else "model",
+                "parts": [{"text": message.text}],
+            }
+            for message in request.messages
         ]
         config = types.GenerateContentConfig(
-            system_instruction=context.system, max_output_tokens=self._max_tokens
+            system_instruction=request.instructions, max_output_tokens=self._max_tokens
         )
         try:
             response = await self._client.aio.models.generate_content(
@@ -72,11 +76,14 @@ class GeminiClient(AIClient):
         except httpx.HTTPError as error:
             raise ModelUnavailableError("Gemini could not be reached") from error
 
-        usage = response.usage_metadata
-        tokens = (usage.total_token_count or 0) if usage else 0
+        usage = _usage(response.usage_metadata)
         if _is_refusal(response):
-            raise ModelRefusedError("Gemini declined to answer", tokens=tokens)
-        return Completion(text=response.text or "", tokens=tokens)
+            raise ModelRefusedError("Gemini declined to answer", tokens=usage.total_tokens if usage else 0)
+        return Completion(
+            text=response.text or "",
+            finish_reason="length" if _finished(response, _CUT) else "stop",
+            usage=usage,
+        )
 
     async def close(self) -> None:
         await self._client.aio.aclose()
@@ -86,4 +93,17 @@ def _is_refusal(response: types.GenerateContentResponse) -> bool:
     """Whether the prompt or the answer was blocked."""
     if response.prompt_feedback and response.prompt_feedback.block_reason:
         return True
-    return any(candidate.finish_reason in _REFUSALS for candidate in response.candidates or [])
+    return _finished(response, _REFUSALS)
+
+
+def _finished(response: types.GenerateContentResponse, reasons: frozenset[types.FinishReason]) -> bool:
+    """Whether the answer ended for one of the reasons."""
+    return any(candidate.finish_reason in reasons for candidate in response.candidates or [])
+
+
+def _usage(usage: types.GenerateContentResponseUsageMetadata | None) -> TokenUsage | None:
+    """Split the total: it includes the thinking, which the number of the answer's tokens does not."""
+    if usage is None or usage.total_token_count is None:
+        return None
+    read = usage.prompt_token_count or 0
+    return TokenUsage(read, usage.total_token_count - read)

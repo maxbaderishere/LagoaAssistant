@@ -161,7 +161,7 @@ async def test_chat_of_another_user_looks_like_a_missing_one(
     assert foreign.headers == missing.headers
     assert [*await session.scalars(select(ChatModel.title))] == ["Private"]
     assert await session.scalar(select(func.count()).select_from(MessageModel)) == 1
-    assert chat_ai.contexts == []
+    assert chat_ai.requests == []
 
 
 @pytest.mark.parametrize(("method", "path", "body"), CHAT_ENDPOINTS)

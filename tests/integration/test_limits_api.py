@@ -181,7 +181,7 @@ async def test_messages_are_limited_per_user(
     assert (await ask(client, chat_id)).status_code == 200
 
     assert_refused(await ask(client, chat_id), "too_many_requests", longest_wait)
-    assert len(chat_ai.contexts) == 1
+    assert len(chat_ai.requests) == 1
 
     assert (await ask(other, await new_chat(other))).status_code == 200
     await end_windows(session)
@@ -196,12 +196,12 @@ async def test_suggestions_are_limited(
     chat_id = await new_chat(client)
     await ask(client, chat_id)
     assert (await client.get(f"/api/chats/{chat_id}/suggestions")).status_code == 200
-    asked = len(helper_ai.contexts)
+    asked = len(helper_ai.requests)
 
     response = await client.get(f"/api/chats/{chat_id}/suggestions")
 
     assert_refused(response, "too_many_requests", 60)
-    assert len(helper_ai.contexts) == asked
+    assert len(helper_ai.requests) == asked
 
 
 async def test_spent_budget_stops_only_its_user(
@@ -213,7 +213,7 @@ async def test_spent_budget_stops_only_its_user(
     assert (await ask(client, chat_id)).status_code == 200
 
     assert_refused(await ask(client, chat_id), "token_budget_exceeded", DAY)
-    assert len(chat_ai.contexts) == 1
+    assert len(chat_ai.requests) == 1
     assert (await ask(other, await new_chat(other))).status_code == 200
 
 
@@ -227,7 +227,7 @@ async def test_spent_service_budget_stops_everyone(
     response = await ask(other, await new_chat(other))
 
     assert_refused(response, "service_budget_exceeded", DAY, status=503)
-    assert len(chat_ai.contexts) == 1
+    assert len(chat_ai.requests) == 1
 
 
 # ---------- one question at a time ----------
@@ -246,7 +246,7 @@ async def test_second_question_waits_for_the_first(client: AsyncClient, chat_ai:
     for response in meanwhile:
         assert_refused(response, "answer_in_progress", 5)
     assert len(meanwhile) == 2
-    assert len(chat_ai.contexts) == 1
+    assert len(chat_ai.requests) == 1
     assert (await client.get("/api/usage")).json()["messages"]["used"] == 1
 
 

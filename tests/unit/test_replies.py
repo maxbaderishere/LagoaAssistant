@@ -105,9 +105,9 @@ async def test_suggest_replies_shows_the_model_only_the_end_of_the_answer() -> N
 
     await suggest_replies(ai, "ъ" * 700 + "{Go} on?")
 
-    [turn] = ai.contexts[0].turns
-    assert turn.text.endswith("{Go} on?")
-    assert turn.text.count("ъ") == 600 - len("{Go} on?")
+    [message] = ai.requests[0].messages
+    assert message.text.endswith("{Go} on?")
+    assert message.text.count("ъ") == 600 - len("{Go} on?")
 
 
 async def test_suggest_replies_passes_on_the_error_of_the_model() -> None:

@@ -15,7 +15,7 @@ from starlette.types import Message
 from app.core.config import AISettings, HelperModelSpec, HelperRole, LimitSettings
 from app.core.db.session import create_sessionmaker
 from app.core.exceptions import ModelQuotaError, ModelRefusedError, ModelUnavailableError
-from app.infrastructure.ai.context import Context, Turn
+from app.gateway.types import AssistantMessage, InferenceRequest, UserMessage
 from app.infrastructure.ai.registry import ModelInfo, ModelRegistry
 from app.modules.auth.models import UserModel
 from app.modules.chats.models import ChatModel, MessageModel, SummaryModel
@@ -91,9 +91,9 @@ async def test_model_sees_the_earlier_messages(client: AsyncClient, chat_id: int
 
     await ask(client, chat_id, "How are you?")
 
-    assert chat_ai.contexts == [
-        Context((Turn("user", "Hi!"),)),
-        Context((Turn("user", "Hi!"), Turn("assistant", "Hello!"), Turn("user", "How are you?"))),
+    assert chat_ai.requests == [
+        InferenceRequest((UserMessage("Hi!"),)),
+        InferenceRequest((UserMessage("Hi!"), AssistantMessage("Hello!"), UserMessage("How are you?"))),
     ]
 
 
@@ -103,7 +103,7 @@ async def test_prompt_is_saved_exactly_as_written(client: AsyncClient, chat_id: 
     await ask(client, chat_id, prompt)
 
     assert await messages(client, chat_id) == [(prompt, "An answer.")]
-    assert chat_ai.contexts[0].turns[-1].text == prompt
+    assert chat_ai.requests[0].messages[-1].text == prompt
 
 
 async def test_picked_model_answers(app: FastAPI, client: AsyncClient, chat_id: int, chat_ai: FakeAI) -> None:
@@ -113,7 +113,7 @@ async def test_picked_model_answers(app: FastAPI, client: AsyncClient, chat_id: 
 
     assert response.json()["model"] == "other"
     assert response.json()["answer"] == "Another answer."
-    assert chat_ai.contexts == []
+    assert chat_ai.requests == []
 
 
 async def test_longest_prompt_is_accepted(client: AsyncClient, chat_id: int) -> None:
@@ -145,7 +145,7 @@ async def test_bad_prompt_is_rejected(
     assert response.status_code == 422, response.text
     assert response.json()["code"] == "invalid_request"
     assert [error["loc"] for error in response.json()["errors"]] == [["body", "prompt"]]
-    assert chat_ai.contexts == []
+    assert chat_ai.requests == []
     assert (await limits.usage(user.id)).messages.used == 0
 
 
@@ -271,7 +271,7 @@ async def test_failing_summary_does_not_spoil_the_answer(
     statuses = [(await ask(client, chat_id, f"q{n}")).status_code for n in range(6)]
 
     assert statuses == [200] * 6
-    assert len(broken.contexts) == 1
+    assert len(broken.requests) == 1
     assert len(await messages(client, chat_id)) == 6
     assert await session.scalar(select(func.count()).select_from(SummaryModel)) == 0
 
@@ -352,7 +352,7 @@ async def test_stopped_request_cancels_the_model_and_saves_nothing(
 
     assert sent[0]["status"] == 499
     assert hanging.cancelled
-    assert helper_ai.contexts == []
+    assert helper_ai.requests == []
     assert await messages(client, chat_id) == []
     assert await title(client, chat_id) is None
     assert await session.scalar(select(func.count()).select_from(AnswerSlotModel)) == 0
@@ -446,7 +446,7 @@ async def test_only_the_first_question_names_the_chat(
     response = await ask(client, chat_id, "Second")
 
     assert response.json()["chat"]["title"] == "Helper text"
-    assert len(helper_ai.contexts) == 1
+    assert len(helper_ai.requests) == 1
 
 
 @pytest.mark.parametrize("failure", ["error", "unusable", "timeout"])
@@ -464,7 +464,7 @@ async def test_question_names_the_chat_when_the_title_model_fails(
     response = await ask(client, chat_id, " What \n is " + "love" * 50)
 
     assert response.status_code == 200
-    assert len(helper_ai.contexts) == 1
+    assert len(helper_ai.requests) == 1
     expected = ("What is " + "love" * 50)[:100]
     assert response.json()["chat"]["title"] == await title(client, chat_id) == expected
 
@@ -500,7 +500,7 @@ async def test_chat_renamed_during_the_answer_keeps_the_title_of_the_user(
     response = await ask(client, chat_id)
 
     assert response.json()["chat"]["title"] == await title(client, chat_id) == "Mine"
-    assert helper_ai.contexts == []
+    assert helper_ai.requests == []
 
 
 async def test_chat_renamed_while_its_title_is_made_up_keeps_the_title_of_the_user(
@@ -564,7 +564,7 @@ async def test_chat_deleted_while_its_summary_is_written_leaves_nothing(
     statuses = [(await ask(client, chat_id, f"q{n}")).status_code for n in range(5)]
 
     assert statuses == [200] * 5
-    assert len(summariser.contexts) == 1
+    assert len(summariser.requests) == 1
     for model in (ChatModel, MessageModel, SummaryModel):
         assert await session.scalar(select(func.count()).select_from(model)) == 0
 
@@ -618,7 +618,7 @@ async def test_question_over_the_token_budget_does_not_reach_the_model(
     response = await ask(client, chat_id)
 
     assert (response.status_code, response.json()["code"]) == (429, "token_budget_exceeded")
-    assert len(chat_ai.contexts) == 1
+    assert len(chat_ai.requests) == 1
 
 
 @pytest.mark.usefixtures("question")
@@ -640,7 +640,7 @@ async def test_longest_answer_is_reserved_while_the_model_writes(
 
     await ask(client, chat_id)
 
-    assert reserved == [chat_ai.contexts[0].estimated_tokens + ai_settings.max_answer_tokens]
+    assert reserved == [chat_ai.requests[0].estimated_tokens + ai_settings.max_answer_tokens]
     assert await spent(limits, user) == 30
 
 
@@ -659,7 +659,7 @@ async def test_question_over_the_message_limit_costs_no_tokens(
     response = await ask(client, chat_id)
 
     assert (response.status_code, response.json()["code"]) == (429, "too_many_requests")
-    assert len(chat_ai.contexts) == 1
+    assert len(chat_ai.requests) == 1
     assert await spent(limits, user) == 7
 
 
@@ -668,7 +668,7 @@ def assert_unfinished_answer_is_charged(tokens: int, ai: FakeAI) -> None:
     if ai.is_free:
         assert tokens == 0
     else:
-        question = ai.contexts[0].estimated_tokens
+        question = ai.requests[0].estimated_tokens
         assert question < tokens < question + 1000
 
 
@@ -725,7 +725,7 @@ async def test_unfinished_answer_costs_no_more_than_the_longest_one(
 
     await ask(client, chat_id)
 
-    assert await spent(limits, user) == chat_ai.contexts[0].estimated_tokens + 2
+    assert await spent(limits, user) == chat_ai.requests[0].estimated_tokens + 2
 
 
 # ---------- the database connection ----------
@@ -794,7 +794,7 @@ async def test_no_connection_is_held_while_a_model_writes(
     assert (await client.get(f"/api/chats/{chat_id}/suggestions")).json() == {"suggestions": ["Helper text"]}
 
     # 5 answers, a title, a summary and the quick replies
-    assert queries == len(chat_ai.contexts) + len(helper_ai.contexts) == 8
+    assert queries == len(chat_ai.requests) + len(helper_ai.requests) == 8
 
 
 # ---------- quick replies ----------
@@ -828,12 +828,12 @@ async def test_replies_to_a_question_are_suggested(suggest: Suggest, helper_ai: 
 
     assert await suggest() == ["Yes", "No"]
 
-    assert "Shall I go on?" in helper_ai.contexts[0].turns[0].text
+    assert "Shall I go on?" in helper_ai.requests[0].messages[0].text
 
 
 async def test_empty_chat_has_no_suggestions(suggest: Suggest, helper_ai: FakeAI) -> None:
     assert await suggest() == []
-    assert helper_ai.contexts == []
+    assert helper_ai.requests == []
 
 
 @pytest.mark.usefixtures("question")
@@ -844,7 +844,7 @@ async def test_only_the_last_answer_counts(
     await session.commit()
 
     assert await suggest() == []
-    assert helper_ai.contexts == []
+    assert helper_ai.requests == []
 
 
 @pytest.mark.usefixtures("question")
@@ -914,4 +914,4 @@ async def test_suggestions_are_limited(
     response = await client.get(f"/api/chats/{chat_id}/suggestions")
 
     assert (response.status_code, response.json()["code"]) == (429, "too_many_requests")
-    assert len(helper_ai.contexts) == 1
+    assert len(helper_ai.requests) == 1

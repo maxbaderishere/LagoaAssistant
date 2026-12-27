@@ -3,7 +3,7 @@
 import re
 
 from app.infrastructure.ai.client import AIClient
-from app.infrastructure.ai.context import Context
+from app.modules.chats.texts import ask_helper
 
 MAX_REPLIES = 3
 REPLY_MAX_LENGTH = 40
@@ -49,8 +49,7 @@ async def suggest_replies(client: AIClient, answer: str) -> list[str]:
     Raises:
         ModelError: The model did not answer.
     """
-    context = Context.build(_PROMPT.format(ending=_ending(answer)))
-    return parse_replies((await client.generate(context)).text)
+    return parse_replies(await ask_helper(client, _PROMPT.format(ending=_ending(answer))))
 
 
 def parse_replies(raw: str) -> list[str]:

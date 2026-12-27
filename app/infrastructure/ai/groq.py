@@ -5,10 +5,12 @@ from typing import Any
 
 import groq
 import httpx
+from groq.types import CompletionUsage
 
 from app.core.exceptions import ModelQuotaError, ModelUnavailableError
-from app.infrastructure.ai.client import AIClient, Completion
-from app.infrastructure.ai.context import Context
+from app.gateway.types import Completion, InferenceRequest, TokenUsage
+from app.infrastructure.ai.client import AIClient
+from app.infrastructure.ai.openai_format import openai_messages
 
 
 class GroqClient(AIClient):
@@ -35,8 +37,8 @@ class GroqClient(AIClient):
         self._model = model
         self._max_tokens = max_tokens
 
-    async def _complete(self, context: Context) -> Completion:
-        messages: list[Any] = context.as_openai_messages()
+    async def _complete(self, request: InferenceRequest) -> Completion:
+        messages: list[Any] = openai_messages(request)
         try:
             response = await self._client.chat.completions.create(
                 model=self._model, messages=messages, max_completion_tokens=self._max_tokens
@@ -52,10 +54,17 @@ class GroqClient(AIClient):
             raise ModelUnavailableError("Groq could not answer") from error
         except groq.APIError as error:
             raise ModelUnavailableError("Groq could not answer") from error
+        choice = response.choices[0]
         return Completion(
-            text=response.choices[0].message.content or "",
-            tokens=response.usage.total_tokens if response.usage else 0,
+            text=choice.message.content or "",
+            finish_reason="length" if choice.finish_reason == "length" else "stop",
+            usage=_usage(response.usage) if response.usage else None,
         )
 
     async def close(self) -> None:
         await self._client.close()
+
+
+def _usage(usage: CompletionUsage) -> TokenUsage:
+    """Split the total, which is what Groq charges for."""
+    return TokenUsage(usage.prompt_tokens, usage.total_tokens - usage.prompt_tokens)

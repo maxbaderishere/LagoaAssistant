@@ -3,6 +3,7 @@
 import pytest
 
 from app.core.exceptions import ModelUnavailableError
+from app.gateway.types import UserMessage
 from app.modules.chats.titles import GENERATED_TITLE_MAX_LENGTH, clean_title, write_title
 from tests.fakes import FakeAI
 
@@ -79,12 +80,12 @@ async def test_write_title_shows_the_model_the_question_and_the_answer() -> None
 
     await write_title(ai, "What is {love}?", "Baby, don't hurt me")
 
-    [context] = ai.contexts
-    assert context.system is None
-    [turn] = context.turns
-    assert turn.role == "user"
-    assert "What is {love}?" in turn.text
-    assert "Baby, don't hurt me" in turn.text
+    [request] = ai.requests
+    assert request.instructions is None
+    [message] = request.messages
+    assert isinstance(message, UserMessage)
+    assert "What is {love}?" in message.text
+    assert "Baby, don't hurt me" in message.text
 
 
 async def test_write_title_shows_only_the_beginning_of_long_texts() -> None:
@@ -92,7 +93,7 @@ async def test_write_title_shows_only_the_beginning_of_long_texts() -> None:
 
     await write_title(ai, "й" * 1001, "ы" * 1001)
 
-    request = ai.contexts[0].turns[0].text
+    request = ai.requests[0].messages[0].text
     assert request.count("й") == 1000
     assert request.count("ы") == 1000
 

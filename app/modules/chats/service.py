@@ -15,6 +15,7 @@ from app.modules.chats.memory import ChatMemory
 from app.modules.chats.models import TITLE_MAX_LENGTH, ChatModel, MessageModel
 from app.modules.chats.replies import asks_question, suggest_replies
 from app.modules.chats.repository import ChatRepository, MessageRepository
+from app.modules.chats.texts import answer_text
 from app.modules.chats.titles import write_title
 from app.modules.limits.service import LimitService
 
@@ -181,14 +182,15 @@ class AnswerService:
         self, user_id: int, chat_id: int, prompt: str, client: AIClient, stopped: StopSignal
     ) -> str:
         """Return the model's answer to the question and charge the user for it."""
-        context = await self._memory.context(chat_id, prompt)
+        request = await self._memory.request(chat_id, prompt)
         await self._session.commit()
         async with self._limits.metered(
-            user_id, client, self._settings.max_answer_tokens, context.estimated_tokens
+            user_id, client, self._settings.max_answer_tokens, request.estimated_tokens
         ) as metered:
             await self._limits.count_message(user_id)
-            answering = run_until_stopped(metered.generate(context), stopped)
-            return (await within(self._settings.answer_timeout, answering)).text
+            answering = run_until_stopped(metered.generate(request), stopped)
+            completion = await within(self._settings.answer_timeout, answering)
+        return answer_text(completion)
 
     async def _name(
         self, user_id: int, chat: ChatModel, prompt: str, answer: str, chat_client: AIClient

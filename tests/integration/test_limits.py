@@ -17,7 +17,7 @@ from app.core.exceptions import (
     TooManyAttemptsError,
     TooManyRequestsError,
 )
-from app.infrastructure.ai.context import Context
+from app.gateway.types import InferenceRequest, UserMessage
 from app.modules.auth.models import UserModel
 from app.modules.limits.models import AnswerSlotModel, CounterModel
 from app.modules.limits.repository import Counter, LimitRepository
@@ -194,7 +194,7 @@ async def test_exactly_the_limit_of_parallel_messages_gets_through(
 
 async def spend(limits: LimitService, user_id: int, tokens: int, estimate: int = 1) -> None:
     async with limits.metered(user_id, FakeAI(tokens=tokens), estimate) as ai:
-        await ai.generate(Context.build("?"))
+        await ai.generate(InferenceRequest((UserMessage("?"),)))
 
 
 async def test_user_budget_ends_when_it_is_spent(
@@ -265,11 +265,11 @@ async def test_local_model_needs_no_budget(
 ) -> None:
     limit_settings.tokens_per_day = 1
     await spend(limits, 1, 1)
-    local = FakeAI()
+    local = FakeAI(tokens=7)
     local.is_free = True
 
     async with limits.metered(1, local, 5000) as ai:
-        await ai.generate(Context.build("?"))
+        await ai.generate(InferenceRequest((UserMessage("?"),)))
 
     assert (await limits.usage(1)).tokens.used == 1
 

@@ -3,7 +3,7 @@
 import re
 
 from app.infrastructure.ai.client import AIClient
-from app.infrastructure.ai.context import Context
+from app.modules.chats.texts import ask_helper
 
 GENERATED_TITLE_MAX_LENGTH = 60
 """Longest title taken from a model; users may give longer ones."""
@@ -33,7 +33,7 @@ async def write_title(client: AIClient, prompt: str, answer: str) -> str:
         ModelError: The model did not answer.
     """
     request = _PROMPT.format(prompt=prompt[:_READ_CHARS], answer=answer[:_READ_CHARS])
-    return clean_title((await client.generate(Context.build(request))).text)
+    return clean_title(await ask_helper(client, request))
 
 
 def clean_title(raw: str) -> str:

@@ -5,11 +5,14 @@ from typing import TYPE_CHECKING
 import anthropic
 
 from app.core.exceptions import ModelQuotaError, ModelRefusedError, ModelUnavailableError
-from app.infrastructure.ai.client import AIClient, Completion
-from app.infrastructure.ai.context import Context
+from app.gateway.types import Completion, InferenceRequest, TokenUsage, UserMessage
+from app.infrastructure.ai.client import AIClient
 
 if TYPE_CHECKING:
     import httpx2  # what the SDK uses instead of httpx
+
+# The limit of the request and that of the model itself
+_CUT = frozenset({"max_tokens", "model_context_window_exceeded"})
 
 
 class ClaudeClient(AIClient):
@@ -36,13 +39,19 @@ class ClaudeClient(AIClient):
         self._model = model
         self._max_tokens = max_tokens
 
-    async def _complete(self, context: Context) -> Completion:
+    async def _complete(self, request: InferenceRequest) -> Completion:
         try:
             response = await self._client.beta.messages.create(
                 model=self._model,
                 max_tokens=self._max_tokens,
-                messages=[{"role": turn.role, "content": turn.text} for turn in context.turns],
-                system=context.system or anthropic.omit,
+                messages=[
+                    {
+                        "role": "user" if isinstance(message, UserMessage) else "assistant",
+                        "content": message.text,
+                    }
+                    for message in request.messages
+                ],
+                system=request.instructions or anthropic.omit,
                 output_config={"effort": "medium"},
                 # A request declined for safety reasons is retried by the API on a fallback model
                 betas=["server-side-fallback-2026-07-01"],
@@ -55,11 +64,13 @@ class ClaudeClient(AIClient):
         except anthropic.APIError as error:
             raise ModelUnavailableError("Claude could not answer") from error
 
-        tokens = response.usage.input_tokens + response.usage.output_tokens
+        usage = TokenUsage(response.usage.input_tokens, response.usage.output_tokens)
         if response.stop_reason == "refusal":
-            raise ModelRefusedError("Claude declined to answer", tokens=tokens)
+            raise ModelRefusedError("Claude declined to answer", tokens=usage.total_tokens)
         return Completion(
-            text="".join(block.text for block in response.content if block.type == "text"), tokens=tokens
+            text="".join(block.text for block in response.content if block.type == "text"),
+            finish_reason="length" if response.stop_reason in _CUT else "stop",
+            usage=usage,
         )
 
     async def close(self) -> None:

@@ -13,8 +13,8 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.config import AISettings, HelperModelSpec, LimitSettings
 from app.core.exceptions import ModelRefusedError, ModelUnavailableError
-from app.infrastructure.ai.client import AIClient, Completion
-from app.infrastructure.ai.context import Context
+from app.gateway.types import AssistantMessage, Completion, InferenceRequest, UserMessage
+from app.infrastructure.ai.client import AIClient
 from app.infrastructure.ai.registry import ModelInfo, ModelRegistry
 from app.modules.auth.models import UserModel
 from app.modules.chats.memory import ChatMemory, MemoryKeeper
@@ -32,13 +32,13 @@ class LosslessSummariser(AIClient):
     def __init__(self) -> None:
         self.error: Exception | None = None
 
-    async def _complete(self, context: Context) -> Completion:
+    async def _complete(self, request: InferenceRequest) -> Completion:
         if self.error is not None:
             raise self.error
-        request = context.turns[-1].text
-        known = re.findall(r"q\d+/a\d+", request)
-        new = [f"{q}/{a}" for q, a in re.findall(r"User: (q\d+)\nAssistant: (a\d+)", request)]
-        return Completion(" ".join(known + new))
+        prompt = request.messages[-1].text
+        known = re.findall(r"q\d+/a\d+", prompt)
+        new = [f"{q}/{a}" for q, a in re.findall(r"User: (q\d+)\nAssistant: (a\d+)", prompt)]
+        return Completion(" ".join(known + new), "stop", None)
 
 
 @pytest.fixture
@@ -71,14 +71,14 @@ async def stored_summary(sessions: Sessions, chat: ChatModel) -> tuple[str, int]
         return (summary.text, summary.last_message_id) if summary else None
 
 
-def remembered(context: Context) -> tuple[list[str], list[str]]:
+def remembered(request: InferenceRequest) -> tuple[list[str], list[str]]:
     """Return the messages covered by the summary and those sent word for word."""
-    *turns, question = context.turns
-    assert question.role == "user"
-    assert [turn.role for turn in turns] == ["user", "assistant"] * (len(turns) // 2)
-    texts = [turn.text for turn in turns]
+    *history, question = request.messages
+    assert isinstance(question, UserMessage)
+    assert [type(message) for message in history] == [UserMessage, AssistantMessage] * (len(history) // 2)
+    texts = [message.text for message in history]
     verbatim = [f"{q}/{a}" for q, a in zip(texts[::2], texts[1::2], strict=True)]
-    return re.findall(r"q\d+/a\d+", context.system or ""), verbatim
+    return re.findall(r"q\d+/a\d+", request.instructions or ""), verbatim
 
 
 def numbered(count: int) -> list[str]:
@@ -103,7 +103,7 @@ async def test_every_message_is_either_in_the_context_or_in_the_summary(
 
     for n in range(1, 21):
         async with sessions() as session:
-            summarised, verbatim = remembered(await ChatMemory(session, ai_settings).context(chat.id, "?"))
+            summarised, verbatim = remembered(await ChatMemory(session, ai_settings).request(chat.id, "?"))
             assert summarised + verbatim == numbered(n - 1)
             assert min(n - 1, keep_last) <= len(verbatim) < keep_last + summarise_every
 
@@ -133,14 +133,14 @@ async def test_memory_catches_up_after_the_summary_model_has_failed(
     summariser.error = ModelUnavailableError("down")
     await ask(range(1, 12))
     # 2 * (keep_last + summarise_every) messages still fit
-    assert remembered(chat_ai.contexts[-1]) == ([], numbered(10))
+    assert remembered(chat_ai.requests[-1]) == ([], numbered(10))
     await ask(range(12, 16))
 
     summariser.error = None
     await limits.release(f"summary:{chat.id}")  # RETRY_AFTER has passed
     await ask(range(16, 25))
 
-    summarised, verbatim = remembered(chat_ai.contexts[-1])
+    summarised, verbatim = remembered(chat_ai.requests[-1])
     assert summarised + verbatim == numbered(23)
     assert len(verbatim) < 5
 
@@ -151,7 +151,9 @@ async def test_memory_catches_up_after_the_summary_model_has_failed(
 async def test_first_question_has_only_itself_as_context(
     session: AsyncSession, chat: ChatModel, ai_settings: AISettings
 ) -> None:
-    assert await ChatMemory(session, ai_settings).context(chat.id, "Hi!") == Context.build("Hi!")
+    request = await ChatMemory(session, ai_settings).request(chat.id, "Hi!")
+
+    assert request == InferenceRequest((UserMessage("Hi!"),))
 
 
 async def test_context_has_nothing_of_other_chats(
@@ -164,7 +166,9 @@ async def test_context_has_nothing_of_other_chats(
     session.add(SummaryModel(chat_id=other.id, text="Secret", last_message_id=message.id - 1))
     await session.commit()
 
-    assert await ChatMemory(session, ai_settings).context(chat.id, "Hi!") == Context.build("Hi!")
+    request = await ChatMemory(session, ai_settings).request(chat.id, "Hi!")
+
+    assert request == InferenceRequest((UserMessage("Hi!"),))
 
 
 @pytest.mark.parametrize(
@@ -177,9 +181,9 @@ async def test_older_messages_that_do_not_fit_are_shortened_but_never_left_out(
     session.add_all(MessageModel(chat_id=chat.id, prompt="q" * 1000, response="a" * 1000) for _ in range(3))
     await session.commit()
 
-    context = await ChatMemory(session, ai_settings).context(chat.id, "A question")
+    request = await ChatMemory(session, ai_settings).request(chat.id, "A question")
 
-    lengths = [len(turn.text) for turn in context.turns[:-1]]
+    lengths = [len(message.text) for message in request.messages[:-1]]
     assert lengths == [501] * 2 * (3 - whole) + [1000] * 2 * whole
 
 
@@ -189,7 +193,28 @@ async def test_short_messages_are_never_shortened(
     ai_settings.max_context_chars = 1
     await add_messages(session, chat, 3)
 
-    assert remembered(await ChatMemory(session, ai_settings).context(chat.id, "?")) == ([], numbered(3))
+    assert remembered(await ChatMemory(session, ai_settings).request(chat.id, "?")) == ([], numbered(3))
+
+
+async def test_summary_is_taken_literally(
+    session: AsyncSession, chat: ChatModel, ai_settings: AISettings
+) -> None:
+    session.add(SummaryModel(chat_id=chat.id, text="Uses {summary} and {0} in Python", last_message_id=1))
+    await session.commit()
+
+    request = await ChatMemory(session, ai_settings).request(chat.id, "Hi!")
+
+    assert request.instructions is not None
+    assert request.instructions.endswith("\n\nUses {summary} and {0} in Python")
+
+
+async def test_empty_summary_is_not_sent(
+    session: AsyncSession, chat: ChatModel, ai_settings: AISettings
+) -> None:
+    session.add(SummaryModel(chat_id=chat.id, text="", last_message_id=1))
+    await session.commit()
+
+    assert (await ChatMemory(session, ai_settings).request(chat.id, "Hi!")).instructions is None
 
 
 # ---------- keeping it up to date ----------
@@ -202,7 +227,7 @@ async def test_nothing_is_summarised_until_a_batch_has_piled_up(
 
     await keeper.update(chat.user_id, chat.id, "fake")
 
-    assert helper_ai.contexts == []
+    assert helper_ai.requests == []
     assert await stored_summary(sessions, chat) is None
 
 
@@ -214,8 +239,8 @@ async def test_oldest_batch_is_summarised(
     await keeper.update(chat.user_id, chat.id, "fake")
 
     assert await stored_summary(sessions, chat) == ("Helper text", messages[2].id)
-    assert "User: q3\nAssistant: a3" in helper_ai.contexts[0].turns[0].text
-    assert "q4" not in helper_ai.contexts[0].turns[0].text
+    assert "User: q3\nAssistant: a3" in helper_ai.requests[0].messages[0].text
+    assert "q4" not in helper_ai.requests[0].messages[0].text
 
 
 async def test_next_batch_is_added_to_the_summary(
@@ -229,7 +254,7 @@ async def test_next_batch_is_added_to_the_summary(
     await keeper.update(chat.user_id, chat.id, "fake")
 
     assert await stored_summary(sessions, chat) == ("Second", messages[5].id)
-    request = helper_ai.contexts[1].turns[0].text
+    request = helper_ai.requests[1].messages[0].text
     assert "Current summary:\nFirst\n" in request
     assert "q3" not in request
     assert "q4" in request
@@ -260,7 +285,7 @@ async def test_failed_summary_keeps_the_previous_one(
     with caplog.at_level(logging.ERROR, "app.modules.chats.memory"):
         await keeper.update(chat.user_id, chat.id, "fake")
 
-    assert len(helper_ai.contexts) == 1
+    assert len(helper_ai.requests) == 1
     assert await stored_summary(sessions, chat) == ("Previous", messages[2].id)
     assert f"Could not update the summary of chat {chat.id}" in caplog.text
 
@@ -274,7 +299,7 @@ async def test_failed_summary_is_not_tried_again_at_once(
     for _ in range(3):
         await keeper.update(chat.user_id, chat.id, "fake")
 
-    assert len(helper_ai.contexts) == 1
+    assert len(helper_ai.requests) == 1
 
 
 async def test_messages_the_model_refuses_to_summarise_do_not_block_the_later_ones(
@@ -301,7 +326,7 @@ async def test_parallel_updates_summarise_a_batch_once(
 
     await asyncio.gather(*(keeper.update(chat.user_id, chat.id, "fake") for _ in range(5)))
 
-    assert len(helper_ai.contexts) == 1
+    assert len(helper_ai.requests) == 1
 
 
 async def test_batch_summarised_just_before_the_claim_is_not_summarised_again(
@@ -325,7 +350,7 @@ async def test_batch_summarised_just_before_the_claim_is_not_summarised_again(
 
     await keeper.update(chat.user_id, chat.id, "fake")
 
-    assert helper_ai.contexts == []
+    assert helper_ai.requests == []
     assert await stored_summary(sessions, chat) == ("By another answer", messages[2].id)
 
 
@@ -340,12 +365,12 @@ async def test_summary_waits_when_the_budget_is_spent(
 ) -> None:
     limit_settings.tokens_per_day = 1
     async with limits.metered(chat.user_id, FakeAI(tokens=1), 1) as ai:
-        await ai.generate(Context.build("?"))
+        await ai.generate(InferenceRequest((UserMessage("?"),)))
     await add_messages(session, chat, 5)
 
     await keeper.update(chat.user_id, chat.id, "fake")
 
-    assert helper_ai.contexts == []
+    assert helper_ai.requests == []
     assert await stored_summary(sessions, chat) is None
 
 
@@ -442,4 +467,4 @@ async def test_model_of_the_chat_replaces_a_missing_summary_model_only_if_allowe
     await client.post(f"/api/chats/{chat.id}/messages", json={"prompt": "q5", "model": "fake"})
 
     assert await stored_summary(sessions, chat) == (summary and (summary, messages[2].id))
-    assert other_ai.contexts == []
+    assert other_ai.requests == []

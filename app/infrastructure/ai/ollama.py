@@ -3,15 +3,16 @@
 import httpx
 
 from app.core.exceptions import ModelUnavailableError
-from app.infrastructure.ai.client import AIClient, Completion
-from app.infrastructure.ai.context import Context
+from app.gateway.types import Completion, InferenceRequest, TokenUsage
+from app.infrastructure.ai.client import AIClient
+from app.infrastructure.ai.openai_format import openai_messages
 
 _LIST_TIMEOUT = 2.0
 """Seconds to wait for the list of models: Ollama is close by or does not run."""
 
 
 class OllamaClient(AIClient):
-    """AI client backed by an Ollama server. Its tokens cost nothing, so they are not counted."""
+    """AI client backed by an Ollama server. Its tokens cost nothing."""
 
     is_free = True
 
@@ -36,10 +37,10 @@ class OllamaClient(AIClient):
         self._model = model
         self._max_tokens = max_tokens
 
-    async def _complete(self, context: Context) -> Completion:
+    async def _complete(self, request: InferenceRequest) -> Completion:
         body = {
             "model": self._model,
-            "messages": context.as_openai_messages(),
+            "messages": openai_messages(request),
             "stream": False,
             "think": False,
             "options": {"num_predict": self._max_tokens},
@@ -49,7 +50,14 @@ class OllamaClient(AIClient):
             response.raise_for_status()
         except httpx.HTTPError as error:
             raise ModelUnavailableError("Ollama could not answer") from error
-        return Completion(text=response.json()["message"]["content"] or "")
+        answer = response.json()
+        read, written = answer.get("prompt_eval_count"), answer.get("eval_count")
+        return Completion(
+            text=answer["message"]["content"] or "",
+            finish_reason="length" if answer.get("done_reason") == "length" else "stop",
+            # Ollama leaves out a number it does not have, such as that of a prompt it has cached
+            usage=None if read is None or written is None else TokenUsage(read, written),
+        )
 
     async def close(self) -> None:
         await self._http.aclose()

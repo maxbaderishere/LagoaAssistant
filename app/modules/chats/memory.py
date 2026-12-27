@@ -12,11 +12,12 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.config import AISettings, LimitSettings
 from app.core.exceptions import ModelError, ModelRefusedError, TooManyRequestsError
+from app.gateway.types import AssistantMessage, InferenceRequest, Message, UserMessage
 from app.infrastructure.ai.client import AIClient, within
-from app.infrastructure.ai.context import Context
 from app.infrastructure.ai.registry import ModelRegistry
 from app.modules.chats.models import MessageModel
 from app.modules.chats.repository import MessageRepository
+from app.modules.chats.texts import ask_helper
 from app.modules.limits.service import LimitService
 
 logger = logging.getLogger(__name__)
@@ -40,16 +41,22 @@ Current summary:
 New messages:
 {dialogue}"""
 
+_SUMMARY_INSTRUCTION = """\
+Summary of the earlier part of this conversation, for your reference. \
+Answer in the language of the user's messages.
+
+{summary}"""
+
 
 class ChatMemory:
-    """Builds the context of a question from what the chat remembers."""
+    """Builds the request for an answer from what the chat remembers."""
 
     def __init__(self, session: AsyncSession, settings: AISettings) -> None:
         self._messages = MessageRepository(session)
         self._settings = settings
 
-    async def context(self, chat_id: int, prompt: str) -> Context:
-        """Return the context to answer a new question of the chat."""
+    async def request(self, chat_id: int, prompt: str) -> InferenceRequest:
+        """Return what to send to the model to answer a new question of the chat."""
         summary = await self._messages.summary(chat_id)
         messages = await self._messages.latest(
             chat_id,
@@ -57,7 +64,15 @@ class ChatMemory:
             limit=2 * (self._settings.keep_last + self._settings.summarise_every),
             after=summary.last_message_id if summary else 0,
         )
-        return Context.build(prompt, self._fitting(messages), summary.text if summary else "")
+        conversation: list[Message] = []
+        for question, answer in self._fitting(messages):
+            conversation += [UserMessage(question), AssistantMessage(answer)]
+        conversation.append(UserMessage(prompt))
+        instructions = None
+        # The text is empty if the model refused the very first messages
+        if summary and summary.text:
+            instructions = _SUMMARY_INSTRUCTION.format(summary=summary.text)
+        return InferenceRequest(tuple(conversation), instructions)
 
     def _fitting(self, messages: list[MessageModel]) -> list[tuple[str, str]]:
         """Return the questions with their answers, the older ones shortened beyond ``max_context_chars``."""
@@ -87,7 +102,7 @@ async def write_summary(client: AIClient, summary: str, messages: list[MessageMo
         for message in messages
     )
     request = _PROMPT.format(summary=summary or "(empty so far)", dialogue=dialogue)
-    return (await client.generate(Context.build(request))).text
+    return await ask_helper(client, request)
 
 
 class MemoryKeeper:

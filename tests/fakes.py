@@ -2,8 +2,8 @@
 
 from collections.abc import Awaitable, Callable
 
-from app.infrastructure.ai.client import AIClient, Completion
-from app.infrastructure.ai.context import Context
+from app.gateway.types import Completion, InferenceRequest, TokenUsage
+from app.infrastructure.ai.client import AIClient
 
 
 class FakeAI(AIClient):
@@ -11,28 +11,29 @@ class FakeAI(AIClient):
 
     Attributes:
         text: The answer.
-        tokens: Tokens each answer costs.
+        tokens: Tokens each answer costs; None if the provider does not tell.
         error: Raised instead of answering, if set.
         during: Awaited while the "model" is writing: what happens in the meantime.
-        contexts: Every context it was given, in order.
+        requests: Every request it was given, in order.
         closed: Whether ``close`` was called.
     """
 
-    def __init__(self, text: str = "An answer.", tokens: int = 0) -> None:
+    def __init__(self, text: str = "An answer.", tokens: int | None = 0) -> None:
         self.text = text
         self.tokens = tokens
         self.error: Exception | None = None
         self.during: Callable[[], Awaitable[object]] | None = None
-        self.contexts: list[Context] = []
+        self.requests: list[InferenceRequest] = []
         self.closed = False
 
-    async def _complete(self, context: Context) -> Completion:
-        self.contexts.append(context)
+    async def _complete(self, request: InferenceRequest) -> Completion:
+        self.requests.append(request)
         if self.during is not None:
             await self.during()
         if self.error is not None:
             raise self.error
-        return Completion(self.text, self.tokens)
+        usage = None if self.tokens is None else TokenUsage(0, self.tokens)
+        return Completion(self.text, "stop", usage)
 
     async def close(self) -> None:
         self.closed = True
